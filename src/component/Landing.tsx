@@ -8,7 +8,7 @@ export default function Landing() {
   return <main className="studio">
     <header><a href="#" className="brand">tigly<span>●</span></a><nav><a href="#work">Work</a><a href="#team">Team</a><a href="#contact">Contact ↗</a></nav></header>
     <section className="hero">
-      <div><h1>Meet a<br/><em>stranger.</em></h1><p>A one-to-one video room for a spontaneous hello.</p>
+      <div><h1>Meet a<br/><em>stranger.</em></h1><p>Looking for an Omegle alternative? Meet a stranger for a one-to-one video chat in your browser.</p>
         <form className="join" onSubmit={e => {e.preventDefault(); if (name.trim()) navigate("/room?name=" + encodeURIComponent(name.trim()));}}>
           <label htmlFor="name">Your display name</label><div><input id="name" required pattern=".*\S.*" maxLength={60} value={name} onChange={e => setName(e.target.value)} placeholder="What should we call you?" /><button className="action yellow">Start chatting ↗</button></div>
         </form></div>

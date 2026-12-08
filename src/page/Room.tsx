@@ -1,278 +1,145 @@
-import { useState, useEffect, useRef } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
+import { Link, Navigate, useSearchParams } from "react-router-dom";
 import socket from "../config/socket";
 import VideoCard from "../component/VideoCard";
 import ControlCard from "../component/ControlCard";
-/** Whether we're still in queue or already matched with a peer */
-type RoomStatus = "searching" | "matched";
-/** WebRTC role: we create the offer (send-offer) or we answer the other peer's offer (receive-offer) */
-type RoomType = "send-offer" | "receive-offer";
 
-const Room = () => {
-  const [searchParams] = useSearchParams();
-  const name = searchParams.get("name");
+const iceServers: RTCIceServer[] = [{ urls: "stun:stun.l.google.com:19302" }];
+if (import.meta.env.VITE_TURN_URL) iceServers.push({
+  urls: import.meta.env.VITE_TURN_URL.split(","),
+  username: import.meta.env.VITE_TURN_USERNAME,
+  credential: import.meta.env.VITE_TURN_PASSWORD,
+});
 
-  // --- Room / matching state (from server) ---
-  const [status, setStatus] = useState<RoomStatus>("searching");
-  const [roomId, setRoomId] = useState<string | null>(null);
-  const [roomType, setRoomType] = useState<RoomType | null>(null);
+export default function Room() {
+  const [params] = useSearchParams();
+  const name = params.get("name")?.trim();
+  const [local, setLocal] = useState<MediaStream | null>(null);
+  const [remote, setRemote] = useState<MediaStream | null>(null);
+  const [status, setStatus] = useState("Allow camera and microphone access to start.");
+  const [matched, setMatched] = useState(false);
+  const skip = useRef<() => void>(() => {});
 
-  // --- Media & WebRTC ---
-  const [localStream, setLocalStream] = useState<MediaStream | null>(null);
-  const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
-  /** Increment when remote stream gets a new track so VideoCard re-attaches and plays */
-  const [remoteStreamKey, setRemoteStreamKey] = useState(0);
-  /** Ref so cleanup can stop tracks even when state is stale */
-  const localStreamRef = useRef<MediaStream | null>(null);
-  const pcRef = useRef<RTCPeerConnection | null>(null);
-  /** Queue ICE candidates until remote description is set */
-  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
-  /** So we only send the offer once (avoids duplicate in Strict Mode) */
-  const offerSentRef = useRef(false);
-  /** Answerer: offer may arrive before PC is ready; buffer it */
-  const pendingOfferRef = useRef<string | null>(null);
-  /** Single remote stream we add all remote tracks to (so we don't overwrite with a single track) */
-  const remoteStreamRef = useRef<MediaStream | null>(null);
-
-  // Join queue on mount; listen for "new-room" when we're matched with another user
   useEffect(() => {
     if (!name) return;
-
-    socket.emit("join_room", { name });
-
-    const onNewRoom = (payload: { type: string; roomId: string }) => {
-      setRoomId(payload.roomId);
-      setRoomType(payload.type as RoomType);
-      setStatus("matched");
+    let closed = false;
+    let media: MediaStream | undefined;
+    let active: { id: string; pc: RTCPeerConnection; ice: RTCIceCandidateInit[] } | undefined;
+    function reset() {
+      const old = active;
+      active = undefined;
+      old?.pc.close();
+      setRemote(null);
+      setMatched(false);
+    }
+    function join() {
+      if (!media || !socket.connected) return;
+      socket.emit("join_room", { name });
+      setStatus("Looking for a stranger…");
+    }
+    function disconnected() {
+      reset();
+      setStatus("Reconnecting to the room server…");
+    }
+    function failed(pc: RTCPeerConnection) {
+      if (active?.pc === pc) setStatus("Media connection failed. Skip to try another stranger.");
+    }
+    async function match({ roomId, type }: { roomId: string; type: string }) {
+      if (!media) return;
+      reset();
+      const pc = new RTCPeerConnection({ iceServers });
+      active = { id: roomId, pc, ice: [] };
+      setMatched(true);
+      setStatus("Matched · Connecting media…");
+      const incoming = new MediaStream();
+      pc.ontrack = ({ track }) => {
+        if (active?.pc !== pc) return;
+        incoming.addTrack(track);
+        setRemote(incoming);
+      };
+      pc.onconnectionstatechange = () => {
+        if (active?.pc !== pc) return;
+        if (pc.connectionState === "connected") setStatus("Connected");
+        if (pc.connectionState === "disconnected") setStatus("Media interrupted · Reconnecting…");
+        if (pc.connectionState === "failed") failed(pc);
+      };
+      pc.onicecandidate = ({ candidate }) => {
+        if (candidate && active?.pc === pc) socket.emit("ice-candidate", { roomId, candidate: candidate.toJSON() });
+      };
+      try {
+        media.getTracks().forEach(track => pc.addTrack(track, media!));
+        if (type === "send-offer") {
+          await pc.setLocalDescription(await pc.createOffer());
+          if (active?.pc === pc) socket.emit("offer", { roomId, sdp: pc.localDescription?.sdp });
+        }
+      } catch { failed(pc); }
+    }
+    type Description = { roomId: string; sdp: string };
+    async function describe(type: RTCSdpType, { roomId, sdp }: Description) {
+      const call = active;
+      if (!call || call.id !== roomId) return;
+      try {
+        await call.pc.setRemoteDescription({ type, sdp });
+        for (const candidate of call.ice.splice(0)) await call.pc.addIceCandidate(candidate);
+        if (type === "offer") {
+          await call.pc.setLocalDescription(await call.pc.createAnswer());
+          if (active === call) socket.emit("answer", { roomId, sdp: call.pc.localDescription?.sdp });
+        }
+      } catch { failed(call.pc); }
+    }
+    const offer = (msg: Description) => describe("offer", msg);
+    const answer = (msg: Description) => describe("answer", msg);
+    function ice({ roomId, candidate }: { roomId: string; candidate: RTCIceCandidateInit }) {
+      const call = active;
+      if (!call || call.id !== roomId) return;
+      if (call.pc.remoteDescription) void call.pc.addIceCandidate(candidate).catch(() => failed(call.pc));
+      else call.ice.push(candidate);
+    }
+    function left({ roomId }: { roomId: string }) {
+      if (active?.id !== roomId) return;
+      reset();
+      setStatus("Your stranger left · Looking for someone new…");
+    }
+    skip.current = () => {
+      if (!active) return;
+      socket.emit("skip", { roomId: active.id });
+      reset();
+      setStatus("Looking for a new stranger…");
     };
-
-    socket.on("new-room", onNewRoom);
-
+    socket.on("connect", join).on("disconnect", disconnected).on("new-room", match)
+      .on("offer", offer).on("answer", answer).on("ice-candidate", ice).on("peer-left", left);
+    // Defer capture past React StrictMode's setup/cleanup probe.
+    queueMicrotask(async () => {
+      if (closed) return;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        if (closed) { stream.getTracks().forEach(track => track.stop()); return; }
+        media = stream;
+        setLocal(stream);
+        if (!socket.connected) setStatus("Connecting to the room server…");
+        join();
+      } catch {
+        if (!closed) setStatus("Camera or microphone unavailable. Check your browser permissions and devices, then leave and rejoin.");
+      }
+    });
     return () => {
-      socket.off("new-room", onNewRoom);
-      socket.emit("leave_room", { name });
+      closed = true;
+      socket.off("connect", join).off("disconnect", disconnected).off("new-room", match)
+        .off("offer", offer).off("answer", answer).off("ice-candidate", ice).off("peer-left", left);
+      if (socket.connected && media) socket.emit("leave_room", { name });
+      reset();
+      media?.getTracks().forEach(track => track.stop());
+      setLocal(null);
     };
   }, [name]);
 
-  /** Request camera + microphone and store the stream for local video and for sending to the peer */
-  const initializeMediaStream = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-      localStreamRef.current = stream;
-      setLocalStream(stream);
-    } catch (e) {
-      console.error("getUserMedia failed", e);
-    }
-  };
-
-  // Get user media on mount; on unmount stop all tracks and close the peer connection
-  useEffect(() => {
-    initializeMediaStream();
-    return () => {
-      localStreamRef.current?.getTracks().forEach((t) => t.stop());
-      localStreamRef.current = null;
-      setLocalStream(null);
-      pcRef.current?.close();
-      pcRef.current = null;
-      offerSentRef.current = false;
-      pendingOfferRef.current = null;
-      pendingIceRef.current = [];
-    };
-  }, []);
-
-  // Answerer: listen for offer as soon as we're matched so we don't miss it if PC isn't ready yet
-  useEffect(() => {
-    if (status !== "matched" || roomType !== "receive-offer" || !roomId) return;
-    const onOffer = ({ sdp }: { sdp: string }) => {
-      pendingOfferRef.current = sdp;
-    };
-    socket.on("offer", onOffer);
-    return () => {
-      socket.off("offer", onOffer);
-    };
-  }, [status, roomType, roomId]);
-
-  // When matched: create RTCPeerConnection (once), add local tracks, and run offer/answer signaling.
-  // Handlers are re-registered every run so they survive React Strict Mode cleanup.
-  useEffect(() => {
-    if (status !== "matched" || !roomId || !roomType || !localStream) return;
-
-    let pc = pcRef.current;
-    if (!pc) {
-      pc = new RTCPeerConnection({
-        iceServers: [
-          { urls: "stun:stun.l.google.com:19302" },
-          { urls: "stun:stun1.l.google.com:19302" },
-        ],
-      });
-      pcRef.current = pc;
-      setRemoteStream(null);
-      remoteStreamRef.current = null;
-
-      pc.onconnectionstatechange = () => {
-        console.log("[WebRTC] connectionState:", pc?.connectionState);
-      };
-      pc.oniceconnectionstatechange = () => {
-        console.log("[WebRTC] iceConnectionState:", pc?.iceConnectionState);
-      };
-      pc.onicegatheringstatechange = () => {
-        console.log("[WebRTC] iceGatheringState:", pc?.iceGatheringState);
-      };
-
-      pc.ontrack = (event) => {
-        console.log("[WebRTC] ontrack:", event.track.kind);
-        const track = event.track;
-        if (!track) return;
-        if (!remoteStreamRef.current) {
-          remoteStreamRef.current = new MediaStream();
-          setRemoteStream(remoteStreamRef.current);
-        }
-        remoteStreamRef.current.addTrack(track);
-        setRemoteStreamKey((k) => k + 1);
-      };
-
-      localStream.getTracks().forEach((track) => pc!.addTrack(track, localStream));
-
-      pc.onicecandidate = (event) => {
-        if (event.candidate) {
-          const candidate = event.candidate.toJSON?.() ?? event.candidate;
-          console.log("[WebRTC] Sending ICE candidate");
-          socket.emit("ice-candidate", { roomId, candidate });
-        }
-      };
-    }
-
-    console.log("[WebRTC] Socket connected:", socket.connected, "roomId:", roomId, "roomType:", roomType);
-
-    const addIceCandidate = async (candidate: RTCIceCandidateInit) => {
-      if (!pcRef.current) return;
-      try {
-        await pcRef.current.addIceCandidate(new RTCIceCandidate(candidate));
-      } catch (e) {
-        console.error("addIceCandidate error:", e);
-      }
-    };
-
-    const flushPendingIceCandidates = async () => {
-      const conn = pcRef.current;
-      if (!conn || pendingIceRef.current.length === 0) return;
-      for (const c of pendingIceRef.current) {
-        try {
-          await conn.addIceCandidate(new RTCIceCandidate(c));
-        } catch (e) {
-          console.error("addIceCandidate (pending) error:", e);
-        }
-      }
-      pendingIceRef.current = [];
-    };
-
-    const handleIceCandidate = async ({ candidate }: { candidate: RTCIceCandidateInit }) => {
-      if (!candidate) return;
-      const conn = pcRef.current;
-      if (!conn) return;
-      console.log("[WebRTC] Received ICE candidate");
-      if (conn.remoteDescription) {
-        await addIceCandidate(candidate);
-      } else {
-        pendingIceRef.current.push(candidate);
-      }
-    };
-
-    const applyOffer = async (sdp: string) => {
-      if (!pcRef.current || roomType !== "receive-offer") return;
-      try {
-        console.log("[WebRTC] Received offer, setting remote description and sending answer");
-        await pcRef.current.setRemoteDescription({ type: "offer", sdp });
-        await flushPendingIceCandidates();
-        const answer = await pcRef.current.createAnswer();
-        await pcRef.current.setLocalDescription(answer);
-        socket.emit("answer", { roomId, sdp: pcRef.current.localDescription?.sdp });
-        console.log("[WebRTC] Answer sent");
-      } catch (e) {
-        console.error("Answer error:", e);
-      }
-    };
-
-    const handleOffer = async ({ sdp }: { sdp: string }) => {
-      pendingOfferRef.current = sdp;
-      if (pcRef.current && roomType === "receive-offer") {
-        const sdpToApply = pendingOfferRef.current;
-        pendingOfferRef.current = null;
-        await applyOffer(sdpToApply);
-      }
-    };
-
-    const handleAnswer = async ({ sdp }: { sdp: string }) => {
-      if (!pcRef.current || roomType !== "send-offer") return;
-      try {
-        console.log("[WebRTC] Received answer, setting remote description");
-        await pcRef.current.setRemoteDescription({ type: "answer", sdp });
-        await flushPendingIceCandidates();
-      } catch (e) {
-        console.error("Set remote description error:", e);
-      }
-    };
-
-    socket.on("offer", handleOffer);
-    socket.on("answer", handleAnswer);
-    socket.on("ice-candidate", handleIceCandidate);
-
-    if (roomType === "send-offer" && !offerSentRef.current) {
-      offerSentRef.current = true;
-      (async () => {
-        try {
-          console.log("[WebRTC] Creating and sending offer");
-          const offer = await pc!.createOffer();
-          await pc!.setLocalDescription(offer);
-          socket.emit("offer", { roomId, sdp: pc!.localDescription?.sdp });
-        } catch (e) {
-          console.error("Offer error:", e);
-        }
-      })();
-    }
-
-    if (roomType === "receive-offer" && pendingOfferRef.current && pcRef.current) {
-      const sdpToApply = pendingOfferRef.current;
-      pendingOfferRef.current = null;
-      applyOffer(sdpToApply);
-    }
-
-    return () => {
-      socket.off("offer", handleOffer);
-      socket.off("answer", handleAnswer);
-      socket.off("ice-candidate", handleIceCandidate);
-    };
-  }, [status, roomId, roomType, localStream]);
-
-  return (
-    <div className="min-h-screen bg-neutral-950 p-6 text-white">
-      <div className="mx-auto max-w-4xl space-y-4">
-        <h1 className="text-xl font-semibold">Hi {name}</h1>
-        {status === "searching" && (
-          <p className="text-amber-400">Searching for a stranger...</p>
-        )}
-        {status === "matched" && (
-          <p className="text-emerald-400">You're connected! Room: {roomId}</p>
-        )}
-        <div className="grid gap-4 sm:grid-cols-2">
-          {localStream && <VideoCard stream={localStream} muted={true} label="You" />}
-          {remoteStream && (
-            <VideoCard
-              key={remoteStreamKey}
-              stream={remoteStream}
-              muted={false}
-              label="Stranger"
-            />
-          )}
-        </div>
-        {localStream && (
-          <div className="flex justify-center">
-            <ControlCard localStream={localStream} />
-          </div>
-        )}
-      </div>
-    </div>
-  );
-};
-
-export default Room;
+  if (!name) return <Navigate to="/" replace />;
+  return <main className="studio room">
+    <header><Link className="brand" to="/">tigly<span>●</span></Link><Link className="action" to="/">Leave room</Link></header>
+    <h1>Live room.</h1><p role="status">{status}</p>
+    <div className="feeds"><VideoCard stream={local} muted label={name + " · You"} />
+      <VideoCard stream={remote} label="Stranger" /></div>
+    <div className="controls"><ControlCard localStream={local} />
+      <button className="action yellow" disabled={!matched} onClick={() => skip.current()}>Skip stranger →</button></div>
+  </main>;
+}

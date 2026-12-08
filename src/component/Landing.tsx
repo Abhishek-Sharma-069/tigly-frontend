@@ -1,29 +1,31 @@
 import { useState } from "react";
-import { Link } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 
-const Landing = () => {
+export default function Landing() {
+  const navigate = useNavigate();
   const [name, setName] = useState("");
-
-  return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-neutral-950 p-6">
-      <div className="w-full max-w-sm space-y-4 rounded-2xl bg-neutral-900 p-8 shadow-xl">
-        <h1 className="text-center text-2xl font-bold text-white">Tigly</h1>
-        <input
-          type="text"
-          placeholder="Your name"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          className="w-full rounded-lg border border-neutral-600 bg-neutral-800 px-4 py-3 text-white placeholder-neutral-500 outline-none transition focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20"
-        />
-        <Link
-          to={`/room?name=${encodeURIComponent(name)}`}
-          className="block rounded-lg bg-amber-500 px-4 py-3 text-center font-semibold text-neutral-900 transition hover:bg-amber-400"
-        >
-          Join Room
-        </Link>
-      </div>
-    </div>
-  );
-};
-
-export default Landing;
+  const inbox = import.meta.env.VITE_CONTACT_EMAIL;
+  return <main className="studio">
+    <header><a href="#" className="brand">tigly<span>●</span></a><nav><a href="#work">Work</a><a href="#team">Team</a><a href="#contact">Contact ↗</a></nav></header>
+    <section className="hero">
+      <div><h1>Meet a<br/><em>stranger.</em></h1><p>A one-to-one video room for a spontaneous hello.</p>
+        <form className="join" onSubmit={e => {e.preventDefault(); if (name.trim()) navigate("/room?name=" + encodeURIComponent(name.trim()));}}>
+          <label htmlFor="name">Your display name</label><div><input id="name" required pattern=".*\S.*" maxLength={60} value={name} onChange={e => setName(e.target.value)} placeholder="What should we call you?" /><button className="action yellow">Start chatting ↗</button></div>
+        </form></div>
+      <div className="poster" aria-hidden="true"><div className="bubble first">Hi!</div><div className="bubble second">Hey.</div></div>
+    </section>
+    <section id="work"><h2>Design studies.</h2><div className="studies">{[
+      ["↗", "The first hello", "From name to live video", "A short entry form leads straight into camera setup. Matching begins when both camera and microphone are ready."],
+      ["⇄", "The next stranger", "One tap between rooms", "Skip closes the current call while keeping your camera preview and mute settings ready for the next conversation."]
+    ].map(([mark,title,summary,body]) => <details key={title}><summary><span className="study-art" aria-hidden="true">{mark}</span><strong>{title}</strong><span>{summary} +</span></summary><p>{body}</p></details>)}</div></section>
+    <section id="team"><h2>Behind the room.</h2><div className="roles"><article><h3>Design</h3><p>The entry screen, motion, and controls you reach for mid-call.</p></article><article><h3>Engineering</h3><p>The matchmaking, signaling, and media connections behind each hello.</p></article></div></section>
+    <section id="contact"><h2>Get in touch.</h2>
+      <a className="action" href="https://www.linkedin.com/in/abhishek-sharma-069-i/">Abhishek Sharma on LinkedIn ↗</a>
+      <form onSubmit={e => {
+      e.preventDefault();
+      const data = new FormData(e.currentTarget);
+      window.location.href = "mailto:" + encodeURIComponent(inbox) + "?subject=Tigly%20feedback&body=" + encodeURIComponent(String(data.get("message")) + "\n\nFrom " + data.get("email"));
+    }}><label>Your email<input type="email" name="email" required /></label><label>Message<textarea name="message" required rows={3}/></label>
+    <button className="action yellow" disabled={!inbox}>Open email draft ↗</button>{!inbox && <p>The studio inbox is currently unavailable.</p>}</form></section>
+  </main>;
+}
